@@ -1954,6 +1954,7 @@ moduleFactories.mapAccess=function()
     local mapCmds=require(lib.Client.MapCmds)
     local records,bindings,tasks={},{},{}
     local wanted,ready=false,true
+    local mapController
     local rootConnection,vault,collisionRoot,refreshWhitelist
     local metrics={moved=0,parts=0,status="idle"}
     local api={}
@@ -2049,7 +2050,10 @@ moduleFactories.mapAccess=function()
             if record.worker then return end
             record.worker=task.defer(function()
                 while next(record.pending)and optimizePacing.Check(valid)do
-                    local object=next(record.pending);record.pending[object]=nil
+                    -- Lượt quét chính có thể drain queue trong lúc Check yield.
+                    local object=next(record.pending)
+                    if not object then break end
+                    record.pending[object]=nil
                     local success,err=pcall(addPart,record,object)
                     if not success then metrics.lastError=tostring(err)end
                 end
@@ -2068,7 +2072,9 @@ moduleFactories.mapAccess=function()
             if not finished or not valid()then return end
             while next(record.pending)do
                 if not optimizePacing.Check(valid)then return end
-                local part=next(record.pending);record.pending[part]=nil
+                local part=next(record.pending)
+                if not part then break end
+                record.pending[part]=nil
                 addPart(record,part)
             end
             -- Chuyển sau khi đã dựng đầy đủ va chạm. Các lookup nhận lại map gốc qua getter.
@@ -2118,12 +2124,16 @@ moduleFactories.mapAccess=function()
             if vault then vault:Destroy();vault=nil end
             if collisionRoot then collisionRoot:Destroy();collisionRoot=nil end
             if refreshWhitelist then pcall(refreshWhitelist)end
+            if mapController and mapController.IsManagedMap==api.IsManagedMap then mapController.IsManagedMap=nil end
+            mapController=nil
             metrics.status="idle";return true
         end
         if wanted then return true end
         local ok,value=pcall(findWhitelist)
         if not ok or type(value)~="function"then metrics.status="native_whitelist_unavailable";return false end
         refreshWhitelist=value;wanted=true;ready=false
+        mapController=controller
+        if controller then controller.IsManagedMap=api.IsManagedMap end
         vault=Instance.new("Folder");vault.Name="DuyDuyRankMaps";vault.Parent=rs
         collisionRoot=Instance.new("Folder");collisionRoot.Name="DuyDuyRankCollision";collisionRoot.Parent=workspace
         for _,key in ipairs({"GetMapFromWorld","GetMapFromWorldUnsafe"})do
@@ -2154,6 +2164,10 @@ moduleFactories.mapAccess=function()
         return true
     end
     function api.IsReady()return ready end
+    function api.IsManagedMap(root)
+        local record=root and records[root.Name]
+        return record~=nil and record.root==root and root.Parent==vault
+    end
     function api.Metrics()local r=table.clone(metrics);r.ready=ready;return r end
     function api.Stop()api.SetEnabled(false)end
     return api
@@ -3141,6 +3155,7 @@ local function hasLiveSceneParent(parent)
     local current=parent
     while current and current~=sceneVault do
         if current==workspace or current:IsDescendantOf(workspace) then return true end
+        if controller.IsManagedMap and controller.IsManagedMap(current)then return true end
         current=parkedGeometry[current] or current.Parent
     end
     return false
@@ -3151,7 +3166,8 @@ local function isStaticArchiveContext(root,parent)
     local zone=parent.Parent
     local map=zone and zone.Parent
     return (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and map~=nil
-        and map.Parent==workspace and map.Name:match("^Map%d*$")~=nil
+        and(map.Parent==workspace or(controller.IsManagedMap and controller.IsManagedMap(map)))
+        and map.Name:match("^Map%d*$")~=nil
 end
 local function archiveStaticRoot(root,parent,runAlive)
     -- Chỉ biên/đồ trang trí PARTS đã tách; giữ Model gốc cho tham chiếu native.
@@ -3426,7 +3442,12 @@ local function startDeepOptimize()
         applyProperties(nativeOrb,orbVisualOverrides)
     end
     local function reconcile()
-        if not initialSweepDone then scheduleDeepReconcile(.5);return end
+        -- Nén chỉ tiết kiệm bộ nhớ: chờ xong bước dọn bắt buộc/sàn/CoreGui,
+        -- rồi chạy nền. Không giữ UI/farm ở trạng thái chờ nén cả bản đồ.
+        if not initialSweepDone or not deepMetrics.setupReady or not deepMetrics.callbacksReady
+            or(controller.CanArchive and not controller.CanArchive())then
+            scheduleDeepReconcile(.5);return
+        end
         deepMetrics.reconciles=(deepMetrics.reconciles or 0)+1
         -- Only records touched by reparent/unload; no Workspace, player or emitter rescan.
         for instance,parent in pairs(parkedGeometry)do
@@ -3892,8 +3913,7 @@ controller.states=states
 -- [OPT-STARTUP] Chỉ phản ánh trạng thái, không quét cây để kiểm tra sẵn sàng.
 controller.StartupState=function()
     local ready=not anyVisual()or(initialSweepDone and not processing
-        and(not states.super or(deepMetrics.setupReady==true and deepMetrics.callbacksReady==true
-            and deepJob==nil and not deepMetrics.reconciling)))
+        and(not states.super or(deepMetrics.setupReady==true and deepMetrics.callbacksReady==true)))
     return {ready=ready,active=controller.active,error=initialSweepError,
         visualPending=math.max(0,last-first+1),scanning=#scanStack>0,
         callbacksReady=not states.super or deepMetrics.callbacksReady==true,
@@ -4151,6 +4171,10 @@ local protectedGui
 -- [RANK-CORE-UI] Destructive; rejoin rebuilds native menus after Super.
 local coreCleaner
 local coreCleanupMetrics={destroyed=0,failed=0,status="idle",checks=0,processing=false,pendingRoots=0}
+local function coreCleanupReady()
+    return(coreCleanupMetrics.checks or 0)>=4 and not coreCleanupMetrics.processing
+        and(coreCleanupMetrics.pendingRoots or 0)==0
+end
 local function stopCoreCleanup()
     if coreCleaner then coreCleaner.Stop();coreCleaner=nil end
 end
@@ -4173,8 +4197,7 @@ function api.WaitForOptimize(cancelled,timeout)
   local controller=getgenv().DuyDuyRankOptimize
   if not controller or not controller.active then return true end
   local state=controller.StartupState and controller.StartupState()
-  local coreDone=not controller.states.super or((coreCleanupMetrics.checks or 0)>=4
-      and not coreCleanupMetrics.processing and(coreCleanupMetrics.pendingRoots or 0)==0)
+  local coreDone=not controller.states.super or coreCleanupReady()
   if state and state.error then return false,"initial sweep: "..state.error end
   if state and state.ready and coreDone
       and (not controller.states.super or not mapAccess or mapAccess.IsReady())then return true end
@@ -4308,7 +4331,11 @@ function api.Configure(config,gui,options)
   sceneAccess.SetEnabled(on)
   original(on,shared)
   suppressGameUI(on)
-  if on and mapAccess then mapAccess.SetEnabled(true,getgenv().DuyDuyRankOptimize)end
+  if on and mapAccess then
+   local opt=getgenv().DuyDuyRankOptimize
+   opt.CanArchive=function()return coreCleanupReady()and mapAccess~=nil and mapAccess.IsReady()end
+   mapAccess.SetEnabled(true,opt)
+  end
  end
  if config.mode=="normal" then
   for id,feature in pairs(all) do
