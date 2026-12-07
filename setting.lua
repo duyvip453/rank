@@ -69,6 +69,48 @@ end)()
 local moduleFactories={}
 local backgroundQueue
 
+-- [OPT-PACING] Ngân sách dùng chung cho việc dọn; không áp vào farm/RPC.
+-- Check/Walk chỉ dùng trong worker có thể yield, không gọi từ callback native đồng bộ.
+local optimizePacing=(function()
+    local touch=game:GetService("UserInputService").TouchEnabled
+    local interval,budget,limit=touch and .05 or .03,touch and .0006 or .001,touch and 12 or 24
+    local started,steps=0,0
+    local metrics={mobile=touch,interval=interval,budget=budget,stepLimit=limit,yields=0}
+    local api={timeout=touch and 300 or 180}
+    function api.Check(alive,force)
+        while true do
+            if alive and not alive()then return false end
+            local now=os.clock()
+            if started==0 or now-started>=interval then started,steps=now,0 end
+            if not force and steps<limit and now-started<budget then
+                steps+=1
+                return true
+            end
+            force=false
+            metrics.yields+=1
+            task.wait(math.max(.01,started+interval-now))
+            -- Worker khác có thể dùng hết budget trước khi lượt này thức dậy.
+            -- Luôn xét lại cả bước/thời gian; không cấp quyền chỉ vì đã đợi.
+        end
+    end
+    function api.Walk(root,visit,alive)
+        local stack={{root}}
+        while #stack>0 do
+            if not api.Check(alive)then return false end
+            local children=stack[#stack]
+            local object=table.remove(children)
+            if #children==0 then table.remove(stack)end
+            if object and object.Parent and visit(object)~=false then
+                local descendants=object:GetChildren()
+                if #descendants>0 then stack[#stack+1]=descendants end
+            end
+        end
+        return true
+    end
+    function api.Metrics()return table.clone(metrics)end
+    return api
+end)()
+
 -- [BACKGROUND-QUEUE] Một tác vụ phụ mỗi lượt; không dùng cho farm/hatch/quest.
 -- Caller chờ bằng coroutine, không polling mỗi frame. Queue chỉ giữ một lượt/worker.
 moduleFactories.backgroundQueue=function()
@@ -1933,7 +1975,8 @@ moduleFactories.mapAccess=function()
         entry.copy:Destroy();record.parts[part]=nil;metrics.parts-=1
     end
     local function addPart(record,part)
-        if not wanted or record.parts[part]or not part:IsA("BasePart")or not part:IsDescendantOf(record.root)then return end
+        if not wanted or records[record.root.Name]~=record or record.parts[part]
+            or not part:IsA("BasePart")or not part:IsDescendantOf(record.root)then return end
         local parent=part.Parent
         local zone=parent and parent.Parent and parent.Parent.Parent
         local bound=parent and parent.Name=="BREAK_ZONES"and parent.Parent.Name=="INTERACT"
@@ -1978,35 +2021,59 @@ moduleFactories.mapAccess=function()
         end
     end
     local function restoreRecord(record)
+        record.cancelled=true
+        if record.worker then pcall(task.cancel,record.worker);record.worker=nil end
+        if record.pending then table.clear(record.pending)end
         for _,connection in ipairs(record.connections)do connection:Disconnect()end
         -- Trả nền thật trước khi bỏ nền thay thế để tránh nhân vật rơi.
         if record.root.Parent==vault then record.root.Parent=workspace end
         for part in pairs(record.parts)do forget(record,part)end
         record.collision:Destroy();record.floor:Destroy()
-        records[record.root.Name]=nil
+        if records[record.root.Name]==record then records[record.root.Name]=nil end
     end
     local function relocate(root)
         if not wanted or root.Parent~=workspace or not root.Name:match("^Map%d+$")then return end
         if records[root.Name]then return end
         local collision=Instance.new("Folder");collision.Name=root.Name;collision.Parent=collisionRoot
         local floor=Instance.new("Folder");floor.Name=root.Name.."_Floors";floor.Parent=collisionRoot
-        local record={root=root,collision=collision,floor=floor,parts={},shells={},connections={}}
+        local record={root=root,collision=collision,floor=floor,parts={},shells={},connections={},pending={},preparing=true}
         records[root.Name]=record
-        local ok,problem=pcall(function()
-            for _,part in ipairs(root:GetDescendants())do addPart(record,part)end
-            -- Chuyển sau khi đã dựng đầy đủ va chạm. Các lookup nhận lại map gốc qua getter.
-            root.Parent=vault
-            record.connections[1]=root.DescendantAdded:Connect(function(part)
-                if wanted and record.root.Parent==vault and part:IsA("BasePart")then
-                    local success,err=pcall(addPart,record,part)
+        local function valid()
+            return wanted and not record.cancelled and records[root.Name]==record
+                and(root.Parent==workspace or root.Parent==vault)
+        end
+        local function queuePart(part)
+            if not valid()or not part:IsA("BasePart")then return end
+            if not part.CanCollide and not(part.Parent and part.Parent.Name=="BREAK_ZONES")then return end
+            record.pending[part]=true
+            if record.worker then return end
+            record.worker=task.defer(function()
+                while next(record.pending)and optimizePacing.Check(valid)do
+                    local object=next(record.pending);record.pending[object]=nil
+                    local success,err=pcall(addPart,record,object)
                     if not success then metrics.lastError=tostring(err)end
                 end
+                record.worker=nil
             end)
+        end
+        local ok,problem=pcall(function()
+            -- Nghe trước khi quét để không bỏ part sinh trong lúc nhường CPU.
+            record.connections[1]=root.DescendantAdded:Connect(queuePart)
             record.connections[2]=root.DescendantRemoving:Connect(function(part)
                 forget(record,part)
                 local shell=record.shells[part]
                 if shell then shell.Parent.Parent:Destroy();record.shells[part]=nil end
             end)
+            local finished=optimizePacing.Walk(root,function(part)addPart(record,part)end,valid)
+            if not finished or not valid()then return end
+            while next(record.pending)do
+                if not optimizePacing.Check(valid)then return end
+                local part=next(record.pending);record.pending[part]=nil
+                addPart(record,part)
+            end
+            -- Chuyển sau khi đã dựng đầy đủ va chạm. Các lookup nhận lại map gốc qua getter.
+            root.Parent=vault
+            record.preparing=false
             record.connections[3]=root.AncestryChanged:Connect(function()
                 if wanted and root.Parent~=vault then task.defer(function()
                     if wanted and root.Parent~=vault and records[root.Name]==record then
@@ -2016,7 +2083,11 @@ moduleFactories.mapAccess=function()
             end)
             refreshWhitelist()
         end)
-        if not ok then restoreRecord(record);error(problem)end
+        if not ok or not valid()or record.preparing then
+            if records[root.Name]==record then restoreRecord(record)end
+            if not ok then error(problem)end
+            return
+        end
         metrics.moved+=1;metrics.status="map_outside_workspace"
     end
     local function queue(root,controller)
@@ -2026,7 +2097,7 @@ moduleFactories.mapAccess=function()
             while wanted and root.Parent==workspace do
                 local state=controller and controller.StartupState and controller.StartupState()
                 if state and state.ready then break end
-                if os.clock()-started>=45 then metrics.status="map_wait_timeout";tasks[root]=nil;ready=next(tasks)==nil;return end
+                if os.clock()-started>=optimizePacing.timeout then metrics.status="map_wait_timeout";tasks[root]=nil;ready=next(tasks)==nil;return end
                 task.wait(0.1)
             end
             if wanted and root.Parent==workspace then
@@ -2128,17 +2199,20 @@ moduleFactories.sceneArchive=function()
   return a==b
  end
  local codec={available=type(compress)=="function" and type(decompress)=="function"}
- function codec.pack(root)
+ function codec.pack(root,checkpoint)
   assert(codec.available,"LZ4 unavailable")
   -- Cha luôn đứng trước con; không phụ thuộc thứ tự GetDescendants của engine.
   local objects={root};local cursor=1
   while cursor<=#objects do
+   if checkpoint then checkpoint()end
    for _,v in ipairs(objects[cursor]:GetChildren()) do objects[#objects+1]=v end
+   assert(#objects<=513,"Scene archive exceeds node budget")
    cursor+=1
   end
   local ids={};for i,v in ipairs(objects) do ids[v]=i end
   local rows={}
   for i,v in ipairs(objects) do
+   if checkpoint then checkpoint()end
    assert(allowed[v.ClassName],"Unsupported scene class: "..v.ClassName)
    if v:IsA("Model") then assert(v.PrimaryPart==nil or ids[v.PrimaryPart],"External model reference") end
    local props={};for _,key in ipairs(common) do props[key]=encode(v[key]) end
@@ -2158,12 +2232,13 @@ moduleFactories.sceneArchive=function()
   assert(decompress(packed,#raw)==raw,"LZ4 verification failed")
   return {data=packed,rawBytes=#raw,nodes=#rows}
  end
- function codec.unpack(record)
+ function codec.unpack(record,checkpoint)
   local archive=http:JSONDecode(decompress(record.data,record.rawBytes))
   assert(archive.version==2 and #archive.nodes==record.nodes,"Invalid scene archive")
   local objects={}
   local ok,problem=pcall(function()
    for i,row in ipairs(archive.nodes) do
+    if checkpoint then checkpoint()end
     assert(allowed[row.class],"Invalid scene class")
     local v=Instance.new(row.class);objects[i]=v
     if v:IsA("Model") then v:ScaleTo(row.scale) end
@@ -2176,6 +2251,7 @@ moduleFactories.sceneArchive=function()
     if row.primary then objects[i].PrimaryPart=assert(objects[row.primary],"Invalid model primary part") end
    end
    for i,row in ipairs(archive.nodes) do
+    if checkpoint then checkpoint()end
     local v=objects[i]
     for key,value in pairs(row.props) do assert(equal(v[key],decode(value)),"Scene property differs: "..key) end
     if v:IsA("Model") then
@@ -2204,6 +2280,7 @@ moduleFactories.rankVisuals=function(isOn,metrics)
     local function on()return active and isOn()end
     -- [OPT-FX-01] Binding có chủ sở hữu; Stop không đè thay đổi của script khác.
     local function bind(environment,name,make)
+        if not on()then return false end
         local original=environment and environment[name]
         if type(original)~="function"then return false end
         local replacement=make(original)
@@ -2307,11 +2384,13 @@ moduleFactories.rankVisuals=function(isOn,metrics)
         ["Scripts.Game.Random Events.Coin Jar"]={[115]=true},
     }
     function api.RefreshCallbacks()
-        if not on()or type(getconnections)~="function"or not debug or type(debug.info)~="function"then return end
+        if not on()then return false end
+        if type(getconnections)~="function"or not debug or type(debug.info)~="function"then return true end
         local run=game:GetService("RunService")
         for _,signal in ipairs({run.Heartbeat,run.RenderStepped,run.Stepped})do
             local ok,connections=pcall(getconnections,signal)
             if ok then for _,connection in ipairs(connections)do
+                if not optimizePacing.Check(on)then return false end
                 local fn=connection.Function
                 if connection.Enabled==true and type(fn)=="function"and not suspended[connection]then
                     local got,source,line=pcall(function()return debug.info(fn,"s"),debug.info(fn,"l")end)
@@ -2331,6 +2410,7 @@ moduleFactories.rankVisuals=function(isOn,metrics)
                 end
             end end
         end
+        return true
     end
     -- [OPT-FX-05] Cleanup trả đúng hàm/listener do khối này sở hữu.
     function api.Stop()
@@ -2351,7 +2431,6 @@ moduleFactories.rankVisuals=function(isOn,metrics)
         if environment.DuyDuyRankNativeVisuals==api then environment.DuyDuyRankNativeVisuals=nil end
     end
     metrics.fxBindings=#bindings
-    api.RefreshCallbacks()
     environment.DuyDuyRankNativeVisuals=api
     return api
 end
@@ -2367,6 +2446,7 @@ moduleFactories.coreCleaner=function(metrics,protected)
     local queue,pending,timers={},{},{}
     local attempts=setmetatable({}, {__mode="k"})
     metrics.status="starting";metrics.remaining=nil
+    metrics.checks=0;metrics.processing=false;metrics.pendingRoots=0
     -- [OPT-CORE-01] Đọc/xóa trong scope executor; luôn trả identity cũ, không yield ở đây.
     local function privileged(fn)
         local getter=getthreadidentity or get_thread_identity or getidentity
@@ -2386,17 +2466,51 @@ moduleFactories.coreCleaner=function(metrics,protected)
         timers[handle]=true
     end
     local enqueue
-    -- [OPT-CORE-02] Một hàng đợi root, không quét descendants hoặc chạy mỗi frame.
+    -- [OPT-CORE-02] Dỡ từ lá lên; tránh Destroy một RobloxGui lớn trong một nhịp.
+    -- Mỗi thao tác đặc quyền không yield; nhường CPU bên ngoài scope identity.
+    local function destroyRoot(root)
+        local stack={{object=root}}
+        local function alive()return running and root.Parent==core end
+        while #stack>0 do
+            if not optimizePacing.Check(alive)then
+                return true,root.Parent~=core
+            end
+            local frame=stack[#stack]
+            local object=frame.object
+            if not frame.children then
+                local ok,children=privileged(function()
+                    assert(object~=protected and not(protected and protected:IsDescendantOf(object)),"Protected UI dependency")
+                    return object:GetChildren()
+                end)
+                if not ok then return false,children end
+                frame.children=children;frame.index=1
+            end
+            local child=frame.children[frame.index]
+            if child then
+                frame.index+=1
+                if child.Parent==object then stack[#stack+1]={object=child}end
+            else
+                local ok,problem=privileged(function()
+                    -- Con sinh thêm trong lúc yield cũng được dỡ từng nhánh.
+                    local children=object:GetChildren()
+                    if #children>0 then frame.children=children;frame.index=1;return end
+                    object:Destroy();table.remove(stack)
+                    metrics.nodesDestroyed=(metrics.nodesDestroyed or 0)+1
+                end)
+                if not ok then return false,problem end
+            end
+        end
+        return true,root.Parent~=core
+    end
     local function process()
         if worker then return end
         worker=task.defer(function()
             while running and #queue>0 do
-                local root=table.remove(queue);pending[root]=nil
-                local ok,removed=privileged(function()
-                    if root==protected or root.Parent~=core then return false end
-                    root:Destroy()
-                    return root.Parent~=core
-                end)
+                local root=table.remove(queue)
+                metrics.processing=true;metrics.pendingRoots=#queue
+                local ok,removed=destroyRoot(root)
+                -- Giữ pending trong cả lúc dỡ; các lượt kiểm 0.8/2/5s không xếp trùng root.
+                pending[root]=nil
                 if ok and removed then
                     metrics.destroyed=(metrics.destroyed or 0)+1
                 elseif not ok or removed==false then
@@ -2407,7 +2521,16 @@ moduleFactories.coreCleaner=function(metrics,protected)
                         if (attempts[root]or 0)<3 then later(.4,function()enqueue(root)end)end
                     end
                 end
-                if #queue>0 then task.wait()end
+                if #queue>0 then optimizePacing.Check(function()return running end,true)end
+            end
+            metrics.processing=false;metrics.pendingRoots=#queue
+            if running and core then
+                local ok,children=privileged(function()return core:GetChildren()end)
+                if ok then
+                    local remaining=0
+                    for _,root in ipairs(children)do if root~=protected then remaining+=1 end end
+                    metrics.remaining=remaining;metrics.status=remaining==0 and "empty"or "partial"
+                end
             end
             worker=nil
         end)
@@ -2415,7 +2538,7 @@ moduleFactories.coreCleaner=function(metrics,protected)
     enqueue=function(root)
         if not running or root==protected or pending[root]or(attempts[root]or 0)>=3 then return end
         attempts[root]=(attempts[root]or 0)+1
-        pending[root]=true;queue[#queue+1]=root;process()
+        pending[root]=true;queue[#queue+1]=root;metrics.pendingRoots=#queue;process()
     end
     -- [OPT-CORE-03] Acquire sau startup, kiểm chứng kết quả; lỗi không giả thành đã xóa.
     local function check()
@@ -2454,6 +2577,7 @@ moduleFactories.coreCleaner=function(metrics,protected)
         if worker then pcall(task.cancel,worker);worker=nil end
         for timer in pairs(timers)do pcall(task.cancel,timer)end
         table.clear(timers);table.clear(queue);table.clear(pending)
+        metrics.processing=false;metrics.pendingRoots=0
         metrics.status="stopped"
     end}
     local stop=api.Stop
@@ -2490,6 +2614,7 @@ local initialSweepDone=true
 local initialSweepError
 local syncItemPopups
 local deepJob
+local deepGeneration=0
 local nativeVisuals
 local deepStarted=false
 local deepConnections,deepTimers={},{}
@@ -2514,7 +2639,7 @@ local proxyConnections={}
 local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Client.InstancingCmds)
 local sceneEnterConnection
 local suspendedCallbacks = {}
-local deepMetrics = {parked=0, suspended=0}
+local deepMetrics = {parked=0,suspended=0,setupReady=false,callbacksReady=false,reconciling=false}
 local sceneCodec=moduleFactories.sceneArchive()
 local archivedStatic={}
 local archiveAttempted=setmetatable({}, {__mode="k"})
@@ -3028,21 +3153,28 @@ local function isStaticArchiveContext(root,parent)
     return (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and map~=nil
         and map.Parent==workspace and map.Name:match("^Map%d*$")~=nil
 end
-local function archiveStaticRoot(root,parent)
+local function archiveStaticRoot(root,parent,runAlive)
     -- Chỉ biên/đồ trang trí PARTS đã tách; giữ Model gốc cho tham chiếu native.
     -- Các loại geometry khác phải được bổ sung codec và kiểm chứng riêng.
     if not sceneCodec.available or archiveAttempted[root] or not isStaticArchiveContext(root,parent)
         or root.Parent~=sceneVault then return false end
     archiveAttempted[root]=true
-    local size=#root:GetDescendants()
-    if size<16 or size>512 then return false end
-    local ok,record=pcall(sceneCodec.pack,root)
+    local function alive()
+        return(not runAlive or runAlive())and controller.active and deepStarted and states.super and root.Parent==sceneVault
+            and parkedGeometry[root]==parent
+    end
+    local function checkpoint()assert(optimizePacing.Check(alive),"Scene archive cancelled")end
+    -- Đếm có giới hạn trước khi đóng gói; không GetDescendants toàn nhánh lớn.
+    local nodes=0
+    local counted=optimizePacing.Walk(root,function()nodes+=1 end,function()return alive()and nodes<=513 end)
+    if not counted or nodes<17 or nodes>513 then return false end
+    local ok,record=pcall(sceneCodec.pack,root,checkpoint)
     if not ok then return end
-    local verified,copy=pcall(sceneCodec.unpack,record)
+    local verified,copy=pcall(sceneCodec.unpack,record,checkpoint)
     if not verified then return end
-    local sameCount=#copy:GetDescendants()==#root:GetDescendants()
+    local sameCount=#copy:GetDescendants()+1==nodes
     copy:Destroy()
-    if not sameCount then return end
+    if not sameCount or not alive()then return end
     local frame=string.format("%010d%010d%010d",#record.data,record.rawBytes,record.nodes)..record.data
     -- Root của map cũ đã dỡ: bỏ frame cũ trước khi ghi tiếp, tránh đầy cache
     -- sau nhiều lần đổi map dù số cảnh đang giữ không tăng.
@@ -3150,12 +3282,13 @@ local function restoreCallbacks()
     end
     deepMetrics.suspended=0
 end
-local function suspendCosmeticCallbacks()
-    if type(getconnections)~="function" or not debug or type(debug.info)~="function" then return end
+local function suspendCosmeticCallbacks(alive)
+    if type(getconnections)~="function" or not debug or type(debug.info)~="function" then return true end
     local prefix="Players."..localPlayer.Name..".PlayerScripts."
     for _,signal in ipairs({runService.Heartbeat,runService.RenderStepped}) do
         local ok,items=pcall(getconnections,signal)
         if ok then for _,connection in ipairs(items) do
+            if not optimizePacing.Check(alive)then return false end
             local fn=connection.Function
             if connection.Enabled==true and not suspendedCallbacks[connection] and type(fn)=="function" then
                 local got,source=pcall(function()return debug.info(fn,"s")end)
@@ -3168,10 +3301,14 @@ local function suspendCosmeticCallbacks()
             end
         end end
     end
+    return true
 end
 local function stopDeepOptimize()
     deepStarted=false
+    deepGeneration+=1
+    deepMetrics.setupReady=false
     deepMetrics.callbacksReady=false
+    deepMetrics.reconciling=false
     if nativeVisuals then nativeVisuals.Stop();nativeVisuals=nil end
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
     for _,connection in ipairs(deepConnections)do connection:Disconnect()end
@@ -3199,8 +3336,18 @@ end
 local function startDeepOptimize()
     if deepStarted then return end
     deepStarted=true
+    deepGeneration+=1
+    local generation=deepGeneration
+    local function alive()return controller.active and states.super and deepStarted and deepGeneration==generation end
+    deepMetrics.setupReady=false
     deepMetrics.callbacksReady=false
-    nativeVisuals=moduleFactories.rankVisuals(function()return controller.active and states.super end,deepMetrics)
+    -- Worker nhường CPU có kiểm tra generation; OFF/re-exec không tiếp tục sửa bản mới.
+    task.defer(function()
+    local success,problem=pcall(function()
+    if not optimizePacing.Check(alive,true)then return end
+    local visuals=moduleFactories.rankVisuals(alive,deepMetrics)
+    if not alive()then visuals.Stop();return end
+    nativeVisuals=visuals
     if sceneInstancing.InstanceGlobalEnter then
         sceneEnterConnection=sceneInstancing.InstanceGlobalEnter:Connect(function()restoreGeometry(true)end)
     end
@@ -3220,9 +3367,8 @@ local function startDeepOptimize()
         end
     end
     if guiScripts then
-        -- A single initial pass; Game/Core scripts, Save, Network and hatch frontend stay alive.
-        for _,script in ipairs(guiScripts:GetDescendants())do disableGuiScript(script)end
         connect(guiScripts.DescendantAdded,disableGuiScript)
+        if not optimizePacing.Walk(guiScripts,disableGuiScript,alive)then return end
     end
     -- [OPT-BACKGROUND-SCRIPTS] Mã đã đọc: UI hotbar Farming có while task.wait().
     -- Rank dùng Save/remote, không dùng UI này. Không mở rộng theo tên gần giống.
@@ -3253,11 +3399,13 @@ local function startDeepOptimize()
         if player.Character then parkGeometry(player.Character)end
     end
     local ok,value=pcall(function()return require(game.ReplicatedStorage.Library.Variables)end)
+    if not alive()then return end
     if ok and type(value)=="table"then
         nativeVariables=value;applyProperties(nativeVariables,{PotatoMode=true})
         deepMetrics.nativePotato=nativeVariables.PotatoMode==true
     end
     local fxOK,fx=pcall(function()return require(game.ReplicatedStorage.Library.Client.WorldFX)end)
+    if not alive()then return end
     if fxOK and type(fx)=="table"then
         nativeWorldFX=fx;worldFXOverrides={}
         local function skipWorldFX()deepMetrics.blockedWorldFX+=1 end
@@ -3267,6 +3415,7 @@ local function startDeepOptimize()
         applyProperties(nativeWorldFX,worldFXOverrides)
     end
     local orbOK,orbClass=pcall(function()return require(game.ReplicatedStorage.Library.Client.OrbCmds.Orb)end)
+    if not alive()then return end
     if orbOK and type(orbClass)=="table"and type(orbClass.Collect)=="function"
         and type(orbClass.RenderParticles)=="function"then
         nativeOrb=orbClass
@@ -3277,6 +3426,7 @@ local function startDeepOptimize()
         applyProperties(nativeOrb,orbVisualOverrides)
     end
     local function reconcile()
+        if not initialSweepDone then scheduleDeepReconcile(.5);return end
         deepMetrics.reconciles=(deepMetrics.reconciles or 0)+1
         -- Only records touched by reparent/unload; no Workspace, player or emitter rescan.
         for instance,parent in pairs(parkedGeometry)do
@@ -3287,31 +3437,35 @@ local function startDeepOptimize()
             end
         end
         if not sceneCodec.available then return end
-        local checks,more=0,false
         for root,parent in pairs(parkedGeometry)do
             if not archiveAttempted[root]and isStaticArchiveContext(root,parent)then
-                if checks>=4 then more=true;break end
-                checks+=1
-                archiveStaticRoot(root,parent)
+                archiveStaticRoot(root,parent,alive)
+                -- Một root/lượt; codec cũng nhường CPU giữa các node/property.
+                scheduleDeepReconcile(.5)
+                break
             end
         end
-        if more then scheduleDeepReconcile(0.15)end
     end
-    local pendingReconcile=false
+    local pendingReconcile,reconcileAgain=false,false
     scheduleDeepReconcile=function(delay)
-        if not deepStarted or not controller.active or not states.super then return end
-        if pendingReconcile then return end
+        if not alive()then return end
+        if pendingReconcile then reconcileAgain=true;return end
         pendingReconcile=true
-        deepJob=task.delay(delay or 0.15,function()
-            deepJob=nil;pendingReconcile=false
-            if not deepStarted or not controller.active or not states.super then return end
+        deepJob=task.delay(delay or .5,function()
+            deepJob=nil
+            if not alive()then return end
+            deepMetrics.reconciling=true
             local success,problem=pcall(reconcile)
+            if not alive()then return end
+            pendingReconcile=false
+            deepMetrics.reconciling=false
             if not success then
                 local message=tostring(problem)
                 if deepMetrics.lastError~=message then
                     deepMetrics.lastError=message;warn("[Super Optimize] Reconcile: "..message)
                 end
             end
+            if reconcileAgain then reconcileAgain=false;scheduleDeepReconcile(.5)end
         end)
     end
     local function debrisHost(host)
@@ -3325,7 +3479,10 @@ local function startDeepOptimize()
     local debris=workspace:FindFirstChild("__DEBRIS")
     if debris then
         connect(debris.ChildAdded,debrisHost)
-        for _,host in ipairs(debris:GetChildren())do debrisHost(host)end
+        for _,host in ipairs(debris:GetChildren())do
+            if not optimizePacing.Check(alive)then return end
+            trackCosmeticHost(host);parkGeometry(host)
+        end
     end
     connect(workspace.ChildAdded,function(root)
         if root.Name=="__DEBRIS"then connect(root.ChildAdded,debrisHost)end
@@ -3351,20 +3508,33 @@ local function startDeepOptimize()
         local index=table.find(deepConnections,connection)
         if index then table.remove(deepConnections,index)end
     end)
-    for _,player in ipairs(players:GetPlayers())do preparePlayer(player)end
-    suspendCosmeticCallbacks()
+    for _,player in ipairs(players:GetPlayers())do
+        if not optimizePacing.Check(alive)then return end
+        preparePlayer(player)
+    end
+    if suspendCosmeticCallbacks(alive)==false then return end
+    if not alive()then return end
+    if nativeVisuals.RefreshCallbacks()==false then return end
     -- One late-startup pass catches GUI callbacks registered while modules were loading.
     local timer
     timer=task.delay(3,function()
         deepTimers[timer]=nil
-        if deepStarted and states.super then
-            suspendCosmeticCallbacks()
-            if nativeVisuals then nativeVisuals.RefreshCallbacks()end
+        if alive()then
+            if suspendCosmeticCallbacks(alive)==false then return end
+            if not alive()then return end
+            if nativeVisuals and nativeVisuals.RefreshCallbacks()==false then return end
+            if not alive()then return end
             deepMetrics.callbacksReady=true
         end
     end)
     deepTimers[timer]=true
     scheduleDeepReconcile()
+    end)
+    if alive()then
+        deepMetrics.setupReady=success
+        if not success then initialSweepError=tostring(problem)end
+    end
+    end)
 end
 controller.deepMetrics=deepMetrics
 
@@ -3496,11 +3666,12 @@ local function startProcessing()
     processing = true
     task.defer(function()
         local lastError
+        local function alive()return controller.active end
         while controller.active and (first<=last or #scanStack>0) do
             local startup=not initialSweepDone
-            local deadline = os.clock()+(startup and 0.0015 or 0.00075)
-            for step=1,(startup and 128 or 64) do
-                if os.clock()>=deadline then break end
+            local pace=optimizePacing.Metrics()
+            for step=1,pace.stepLimit do
+                if not optimizePacing.Check(alive)then break end
                 -- Dành lượt định kỳ cho thay đổi mới trong khi quét cảnh ban đầu.
                 local object,walk
                 if step%4==1 then object=nextQueuedVisual() end
@@ -3514,7 +3685,9 @@ local function startProcessing()
                     warn("[Optimize] " .. lastError)
                 end
             end
-            if first<=last or #scanStack>0 then runService.Heartbeat:Wait() end
+            if first<=last or #scanStack>0 then
+                if not optimizePacing.Check(alive,true)then break end
+            end
         end
         table.clear(queue);table.clear(pending);table.clear(scanStack)
         first,last,processing=1,0,false
@@ -3719,11 +3892,12 @@ controller.states=states
 -- [OPT-STARTUP] Chỉ phản ánh trạng thái, không quét cây để kiểm tra sẵn sàng.
 controller.StartupState=function()
     local ready=not anyVisual()or(initialSweepDone and not processing
-        and(not states.super or(deepMetrics.callbacksReady==true and deepJob==nil)))
+        and(not states.super or(deepMetrics.setupReady==true and deepMetrics.callbacksReady==true
+            and deepJob==nil and not deepMetrics.reconciling)))
     return {ready=ready,active=controller.active,error=initialSweepError,
         visualPending=math.max(0,last-first+1),scanning=#scanStack>0,
         callbacksReady=not states.super or deepMetrics.callbacksReady==true,
-        archivePending=deepJob~=nil}
+        archivePending=deepJob~=nil or deepMetrics.reconciling==true,pacing=optimizePacing.Metrics()}
 end
 controller.stop=function()
     if not controller.active then return end
@@ -3976,7 +4150,7 @@ local uiAddedConnection
 local protectedGui
 -- [RANK-CORE-UI] Destructive; rejoin rebuilds native menus after Super.
 local coreCleaner
-local coreCleanupMetrics={destroyed=0,failed=0,status="idle"}
+local coreCleanupMetrics={destroyed=0,failed=0,status="idle",checks=0,processing=false,pendingRoots=0}
 local function stopCoreCleanup()
     if coreCleaner then coreCleaner.Stop();coreCleaner=nil end
 end
@@ -3989,7 +4163,7 @@ function api.ReadOptimizeDiagnostics()
  return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
   scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics),
   farm=all.FarmFastFarm and all.FarmFastFarm.metrics(),map=mapAccess and mapAccess.Metrics(),
-  background=backgroundQueue and backgroundQueue.Metrics()}
+  background=backgroundQueue and backgroundQueue.Metrics(),pacing=optimizePacing.Metrics()}
 end
 -- [OPT-STARTUP] UI gọi sau các toggle Optimize, trước mọi toggle farm/rank.
 function api.WaitForOptimize(cancelled,timeout)
@@ -3999,11 +4173,12 @@ function api.WaitForOptimize(cancelled,timeout)
   local controller=getgenv().DuyDuyRankOptimize
   if not controller or not controller.active then return true end
   local state=controller.StartupState and controller.StartupState()
-  local coreDone=not controller.states.super or(coreCleanupMetrics.checks or 0)>=4
+  local coreDone=not controller.states.super or((coreCleanupMetrics.checks or 0)>=4
+      and not coreCleanupMetrics.processing and(coreCleanupMetrics.pendingRoots or 0)==0)
   if state and state.error then return false,"initial sweep: "..state.error end
   if state and state.ready and coreDone
       and (not controller.states.super or not mapAccess or mapAccess.IsReady())then return true end
-  if os.clock()-started>=(timeout or 90)then
+  if os.clock()-started>=(timeout or optimizePacing.timeout)then
    return false,"optimization startup timed out; farm was not started"
   end
   task.wait(0.05)
