@@ -2608,6 +2608,7 @@ end
 moduleFactories.optimize=function()
 local features = {}
 local lighting = game:GetService("Lighting")
+local soundService = game:GetService("SoundService")
 local players = game:GetService("Players")
 local localPlayer = players.LocalPlayer
 local tweenService = game:GetService("TweenService")
@@ -3587,6 +3588,11 @@ local function applyGlobalSettings()
         values.EnvironmentDiffuseScale, values.EnvironmentSpecularScale = 0, 0
     end
     applyProperties(lighting, values)
+    -- [OPT-PRESENTATION] Presentation only; never stop Sound/Ended or alter physics.
+    applyProperties(soundService, states.super and {
+        AmbientReverb=Enum.ReverbType.NoReverb, DopplerScale=0,
+        AcousticSimulationEnabled=false,
+    } or {})
     local ok, rendering = pcall(function() return settings().Rendering end)
     if ok then
         applyProperties(rendering, states.super and {
@@ -3596,7 +3602,10 @@ local function applyGlobalSettings()
     end
     local got, userSettings = pcall(function() return UserSettings():GetService("UserGameSettings") end)
     if got then
-        applyProperties(userSettings, states.super and {SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel1} or {})
+        applyProperties(userSettings, states.super and {
+            SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel1,
+            ReducedMotion=true, VignetteEnabled=false,
+        } or {})
     end
 end
 
@@ -3860,22 +3869,60 @@ features.OptimizeSuper = {
     end,
 }
 
--- Lưu giới hạn FPS của client trước khi bật toggle.
-local fpsTarget = 30
+-- [OPT-FPS-GOVERNOR] 12 at startup/settle, 8 steady; no global setfpscap hook.
+local fpsTarget = 12
 local previousFpsCap
 local fpsEnabled = false
 local setFpsCap = setfpscap or set_fps_cap
 local getFpsCap = getfpscap or get_fps_cap
+local fpsJob
+local fpsConnections={}
+local fpsBoostUntil=0
+local fpsBootAt=0
+local lastFpsApplied
+local fpsError
+
+local function readFpsCap()
+    if type(getFpsCap)~="function"then return nil end
+    local ok,value=pcall(getFpsCap)
+    if ok and type(value)=="number"and value>=0 then return value end
+end
+
+local function desiredFpsCap()
+    local now=os.clock()
+    if now<fpsBoostUntil or not localPlayer.Character
+        or(localPlayer:GetAttribute("__LOADED")~=true and now-fpsBootAt<180)then
+        return fpsTarget
+    end
+    return math.min(8,fpsTarget)
+end
 
 -- Áp dụng giới hạn FPS qua API của executor.
 local function applyFpsCap(value)
     if type(setFpsCap) ~= "function" then
-        warn("[FPS Limit] Executor không hỗ trợ giới hạn FPS")
+        if fpsError~="unsupported"then warn("[FPS Limit] Executor không hỗ trợ giới hạn FPS")end
+        fpsError="unsupported"
         return false
     end
     local ok, err = pcall(setFpsCap, value)
-    if not ok then warn("[FPS Limit] " .. tostring(err)) end
+    if ok then lastFpsApplied=value;fpsError=nil
+    elseif fpsError~=tostring(err)then fpsError=tostring(err);warn("[FPS Limit] "..fpsError)end
     return ok
+end
+
+local function stopFpsGovernor()
+    fpsEnabled=false
+    if fpsJob then pcall(task.cancel,fpsJob);fpsJob=nil end
+    for _,connection in ipairs(fpsConnections)do connection:Disconnect()end
+    table.clear(fpsConnections)
+end
+
+local function refreshFpsCap()
+    if controller.active and fpsEnabled then
+        local wanted=desiredFpsCap()
+        if readFpsCap()~=wanted then return applyFpsCap(wanted)end
+        return true
+    end
 end
 
 features.OptimizeFpsLimit = {
@@ -3887,24 +3934,39 @@ features.OptimizeFpsLimit = {
             return false
         end
         fpsTarget = fps
-        if fpsEnabled then applyFpsCap(fpsTarget) end
+        if fpsEnabled then refreshFpsCap()end
         return true
     end,
     duy = function(enabled)
         if not controller.active or enabled == fpsEnabled then return end
         if enabled then
-            local saved = 0
-            if type(getFpsCap) == "function" then
-                local ok, value = pcall(getFpsCap)
-                if ok and type(value) == "number" then saved = value end
-            end
+            local saved=readFpsCap()or 0
+            fpsBootAt=os.clock();fpsBoostUntil=fpsBootAt+150
             if applyFpsCap(fpsTarget) then
                 previousFpsCap = saved
                 fpsEnabled = true
+                local function boost()
+                    if not controller.active or not fpsEnabled then return end
+                    fpsBoostUntil=math.max(fpsBoostUntil,os.clock()+30)
+                    refreshFpsCap()
+                end
+                fpsConnections[#fpsConnections+1]=localPlayer.CharacterAdded:Connect(boost)
+                fpsConnections[#fpsConnections+1]=localPlayer.OnTeleport:Connect(boost)
+                fpsJob=task.spawn(function()
+                    while controller.active and fpsEnabled do
+                        task.wait(5)
+                        if controller.active and fpsEnabled then refreshFpsCap()end
+                    end
+                end)
             end
-        elseif applyFpsCap(previousFpsCap) then
+        else
+            -- Don't overwrite a cap another script changed after our last write.
+            local current=readFpsCap()
+            local owned=current==nil or current==lastFpsApplied
+            stopFpsGovernor()
+            if owned and previousFpsCap~=nil then applyFpsCap(previousFpsCap)end
             previousFpsCap = nil
-            fpsEnabled = false
+            lastFpsApplied=nil
         end
     end,
 }
@@ -4149,7 +4211,7 @@ end
 local api={}
 api.Defaults={FarmAutoTap=false,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
- OptimizeSuper=true,OptimizeFpsLimit=false,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
+ OptimizeSuper=true,OptimizeFpsLimit=true,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
  FarmAutoPetSlot=true,FarmAutoEggSlot=true,FarmAutoBuyNextArea=true}
 local loaded,all={},{}
